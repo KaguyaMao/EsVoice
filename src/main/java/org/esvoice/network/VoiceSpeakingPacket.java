@@ -1,64 +1,58 @@
 package org.esvoice.network;
 
 import net.minecraft.network.FriendlyByteBuf;
-import net.minecraftforge.network.NetworkEvent;
+import org.esradial.es.net.CodecBounds;
+import org.esradial.es.network.EsBufCodec;
 import org.esvoice.voice.VoiceChannel;
 
-import java.lang.invoke.MethodHandle;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.MethodType;
+import javax.annotation.Nullable;
 import java.util.UUID;
-import java.util.function.Supplier;
 
-public record VoiceSpeakingPacket(UUID speakerId, String speakerName, VoiceChannel channel) {
+/**
+ * 服务端推送给听众的实时说话者 HUD 通知数据包（S2C）。
+ */
+public final class VoiceSpeakingPacket {
+    private static final int HAS_NAME_FLAG = 0x80;
 
-    private static final int NAME_PRESENT_FLAG = 0x80;
-    private static final int CHANNEL_MASK = 0x7F;
+    private final UUID speakerId;
+    @Nullable
+    private final String speakerName;
+    private final VoiceChannel channel;
+
+    public VoiceSpeakingPacket(UUID speakerId, @Nullable String speakerName, VoiceChannel channel) {
+        this.speakerId = speakerId;
+        this.speakerName = speakerName;
+        this.channel = channel == null ? VoiceChannel.PUBLIC : channel;
+    }
+
+    public UUID getSpeakerId() {
+        return speakerId;
+    }
+
+    @Nullable
+    public String getSpeakerName() {
+        return speakerName;
+    }
+
+    public VoiceChannel getChannel() {
+        return channel;
+    }
 
     public static void encode(VoiceSpeakingPacket packet, FriendlyByteBuf buffer) {
         buffer.writeUUID(packet.speakerId);
-        boolean hasName = packet.speakerName != null;
-        buffer.writeByte(packet.channel.getId() | (hasName ? NAME_PRESENT_FLAG : 0));
+        boolean hasName = packet.speakerName != null && !packet.speakerName.isEmpty();
+        buffer.writeByte(packet.channel.getId() | (hasName ? HAS_NAME_FLAG : 0));
         if (hasName) {
-            buffer.writeUtf(packet.speakerName, 64);
+            EsBufCodec.writeBoundedUtf(buffer, packet.speakerName, CodecBounds.MAX_STRING_ID);
         }
     }
 
     public static VoiceSpeakingPacket decode(FriendlyByteBuf buffer) {
         UUID speakerId = buffer.readUUID();
-        int header = buffer.readUnsignedByte();
-        String speakerName = (header & NAME_PRESENT_FLAG) != 0 ? buffer.readUtf(64) : null;
-        return new VoiceSpeakingPacket(speakerId, speakerName,
-                VoiceChannel.fromId(header & CHANNEL_MASK));
-    }
-
-    public static void handle(VoiceSpeakingPacket packet, Supplier<NetworkEvent.Context> contextSupplier) {
-        NetworkEvent.Context context = contextSupplier.get();
-        context.enqueueWork(() -> ClientHandler.handle(packet));
-        context.setPacketHandled(true);
-    }
-
-    /** Loaded lazily only when a client-bound packet is handled. */
-    private static final class ClientHandler {
-        private static final MethodHandle ON_SPEAKING = findHandler();
-
-        private static MethodHandle findHandler() {
-            try {
-                return MethodHandles.publicLookup().findStatic(
-                        Class.forName("org.esvoice.client.VoiceSpeakerHud"),
-                        "onSpeaking",
-                        MethodType.methodType(void.class, UUID.class, String.class, VoiceChannel.class));
-            } catch (ReflectiveOperationException exception) {
-                throw new ExceptionInInitializerError(exception);
-            }
-        }
-
-        private static void handle(VoiceSpeakingPacket packet) {
-            try {
-                ON_SPEAKING.invokeExact(packet.speakerId, packet.speakerName, packet.channel);
-            } catch (Throwable throwable) {
-                throw new IllegalStateException("Failed to update the Esvoice speaker HUD", throwable);
-            }
-        }
+        int header = buffer.readByte() & 0xFF;
+        boolean hasName = (header & HAS_NAME_FLAG) != 0;
+        VoiceChannel channel = VoiceChannel.fromId(header & ~HAS_NAME_FLAG);
+        String name = hasName ? EsBufCodec.readBoundedUtf(buffer, CodecBounds.MAX_STRING_ID) : null;
+        return new VoiceSpeakingPacket(speakerId, name, channel);
     }
 }

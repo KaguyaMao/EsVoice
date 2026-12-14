@@ -2,40 +2,55 @@ package org.esvoice.network;
 
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraftforge.network.NetworkRegistry;
-import net.minecraftforge.network.NetworkDirection;
-import net.minecraftforge.network.PacketDistributor;
-import net.minecraftforge.network.simple.SimpleChannel;
+import org.esradial.es.net.SlidingWindowRateLimiter;
+import org.esradial.es.network.EsNetworkChannel;
 import org.esvoice.Esvoice;
+import org.esvoice.client.RadioTransmitController;
+import org.esvoice.client.VoiceSpeakerHud;
+import org.esvoice.voice.VoiceChannel;
+import org.esvoice.voice.VoiceChannelRouter;
 
-import java.util.Optional;
+import java.util.UUID;
 
+/**
+ * EsVoice 安全网络通道（基于 EsRadial 强方向约束与每玩家滑动窗口限流）。
+ */
 public final class EsvoiceNetwork {
+    private static final String PROTOCOL = "5";
+    private static final EsNetworkChannel CHANNEL = new EsNetworkChannel(
+            ResourceLocation.fromNamespaceAndPath(Esvoice.MODID, "main"), PROTOCOL);
+    private static boolean registered;
 
-    // Version 4 drops the DIRECT channel and the VoiceModePacket target-squad field.
-    private static final String PROTOCOL = "4";
-    private static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
-            ResourceLocation.fromNamespaceAndPath(Esvoice.MODID, "main"),
-            () -> PROTOCOL,
-            PROTOCOL::equals,
-            PROTOCOL::equals
-    );
+    private EsvoiceNetwork() { }
 
-    private static int packetId;
-
-    private EsvoiceNetwork() {
-    }
-
-    public static void register() {
-        CHANNEL.registerMessage(packetId++, VoiceModePacket.class,
-                VoiceModePacket::encode, VoiceModePacket::decode, VoiceModePacket::handle,
-                Optional.of(NetworkDirection.PLAY_TO_SERVER));
-        CHANNEL.registerMessage(packetId++, VoiceModeAckPacket.class,
-                VoiceModeAckPacket::encode, VoiceModeAckPacket::decode, VoiceModeAckPacket::handle,
-                Optional.of(NetworkDirection.PLAY_TO_CLIENT));
-        CHANNEL.registerMessage(packetId++, VoiceSpeakingPacket.class,
-                VoiceSpeakingPacket::encode, VoiceSpeakingPacket::decode, VoiceSpeakingPacket::handle,
-                Optional.of(NetworkDirection.PLAY_TO_CLIENT));
+    public static synchronized void register() {
+        if (registered) {
+            return;
+        }
+        registered = true;
+        CHANNEL.registerC2S(
+                VoiceModePacket.class,
+                VoiceModePacket::encode,
+                VoiceModePacket::decode,
+                (packet, sender) -> {
+                    VoiceChannel granted = VoiceChannelRouter.setRequestedChannel(sender, packet.getChannel());
+                    acknowledgeMode(sender, new VoiceModeAckPacket(granted));
+                },
+                new SlidingWindowRateLimiter(1_000L, 20)
+        );
+        CHANNEL.registerS2C(
+                VoiceModeAckPacket.class,
+                VoiceModeAckPacket::encode,
+                VoiceModeAckPacket::decode,
+                () -> packet -> RadioTransmitController.confirm(packet.getChannel())
+        );
+        CHANNEL.registerS2C(
+                VoiceSpeakingPacket.class,
+                VoiceSpeakingPacket::encode,
+                VoiceSpeakingPacket::decode,
+                () -> packet -> VoiceSpeakerHud.onSpeaking(
+                        packet.getSpeakerId(), packet.getSpeakerName(), packet.getChannel())
+        );
     }
 
     public static void sendMode(VoiceModePacket packet) {
@@ -43,10 +58,18 @@ public final class EsvoiceNetwork {
     }
 
     public static void sendSpeaking(ServerPlayer player, VoiceSpeakingPacket packet) {
-        CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), packet);
+        CHANNEL.sendToPlayer(player, packet);
     }
 
     public static void acknowledgeMode(ServerPlayer player, VoiceModeAckPacket packet) {
-        CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), packet);
+        CHANNEL.sendToPlayer(player, packet);
+    }
+
+    public static void clearPlayerRateLimits(UUID playerId) {
+        CHANNEL.clearPlayerRateLimits(playerId);
+    }
+
+    public static void clearAllRateLimits() {
+        CHANNEL.clearAllRateLimits();
     }
 }

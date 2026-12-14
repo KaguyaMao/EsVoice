@@ -1,25 +1,15 @@
 package org.esvoice.client;
 
-import cc.sighs.auratip.api.client.TipClientApi;
-import cc.sighs.auratip.api.tip.TipBuilder;
-import cc.sighs.auratip.client.render.TipOverlay;
-import cc.sighs.auratip.data.TipData;
 import net.minecraft.network.chat.Component;
-import net.minecraft.resources.ResourceLocation;
-
-import java.util.List;
-import java.util.Map;
+import org.esradial.es.client.ui.EsToastOverlay;
 
 /**
- * Low-frequency AuraTip status notifications for voice connectivity.
+ * 语音连接状态变更通知（基于 EsRadial 内置 {@link EsToastOverlay}，彻底脱离 AuraTip 依赖）。
  */
 public final class EsvoiceAuraTipNotifications {
-
     private static Boolean lastVoiceConnected;
-    private static long sequence;
 
-    private EsvoiceAuraTipNotifications() {
-    }
+    private EsvoiceAuraTipNotifications() { }
 
     public static void update(boolean inGame, boolean voiceConnected) {
         if (!inGame) {
@@ -34,36 +24,14 @@ public final class EsvoiceAuraTipNotifications {
             return;
         }
         lastVoiceConnected = voiceConnected;
-        show(
-            Component.translatable(voiceConnected
+        String msg = Component.translatable(voiceConnected
                 ? "notification.esvoice.connected"
-                : "notification.esvoice.disconnected"),
-            voiceConnected ? "#FF72A77B" : "#FFB65D54");
-    }
-
-    private static void show(Component message, String accent) {
-        if (TipOverlay.INSTANCE.isActive()) {
-            return;
-        }
-        TipData tip = new TipBuilder(ResourceLocation.fromNamespaceAndPath(
-            "esvoice", "connection_" + ++sequence))
-            .visual(visual -> visual
-                .size(220, 54)
-                .positionPreset("RIGHT_CENTER")
-                .animationStyle(ResourceLocation.fromNamespaceAndPath(
-                    "auratip", "slide_in_right"))
-                .animationSpeed(1.4f)
-                .themeColor(accent)
-                .stripeWidth(3)
-                .background(TipData.VisualSettings.BackgroundType.SOLID,
-                    List.of("#EE15191B"), 0)
-                .backgroundRounded(false))
-            .behavior(behavior -> behavior
-                .duration(50)
-                .pauseOnHover(true)
-                .allowPaging(false))
-            .page(0, page -> page.content(message))
-            .build();
-        TipClientApi.enqueue(List.of(tip), Map.of());
+                : "notification.esvoice.disconnected").getString();
+        EsToastOverlay.push(
+                "战术语音",
+                msg,
+                voiceConnected ? EsToastOverlay.Level.SUCCESS : EsToastOverlay.Level.ERROR,
+                2_600L
+        );
     }
 }

@@ -22,8 +22,6 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
-import se.mickelus.mutil.gui.GuiElement;
-
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -48,6 +46,8 @@ public final class EsvoiceVoiceChatScreen extends EsvoiceMutilScreen {
     private volatile double microphoneLevel = AudioUtils.LOWEST_DB;
     private String transientMessage;
     private long transientMessageUntil;
+    private List<String> cachedMicrophones;
+    private List<String> cachedSpeakers;
 
     public EsvoiceVoiceChatScreen() {
         this(null);
@@ -59,7 +59,7 @@ public final class EsvoiceVoiceChatScreen extends EsvoiceMutilScreen {
     }
 
     @Override
-    protected void buildMutilRoot(GuiElement root) {
+    protected void buildMutilRoot(EsVoiceGuiElement root) {
         int panelW = Math.min(MAX_PANEL_WIDTH, Math.max(296, width - 16));
         int panelH = Math.min(MAX_PANEL_HEIGHT, Math.max(210, height - 16));
         int panelX = (width - panelW) / 2;
@@ -134,7 +134,7 @@ public final class EsvoiceVoiceChatScreen extends EsvoiceMutilScreen {
         rebuildMutilRoot();
     }
 
-    private void buildOverview(GuiElement content, int width) {
+    private void buildOverview(EsVoiceGuiElement content, int width) {
         int x = 7;
         int y = 7;
         int half = (width - 18) / 2;
@@ -180,9 +180,9 @@ public final class EsvoiceVoiceChatScreen extends EsvoiceMutilScreen {
                 () -> Minecraft.getInstance().setScreen(new EsvoiceTutorialScreen(this, true))));
     }
 
-    private void channelCard(GuiElement content, int x, int y, int width, String nameKey,
+    private void channelCard(EsVoiceGuiElement content, int x, int y, int width, String nameKey,
                              String descriptionKey, KeyMapping mapping, int color) {
-        GuiElement card = EsvoiceMutilWidgets.softPanel(x, y, width, 36);
+        EsVoiceGuiElement card = EsvoiceMutilWidgets.softPanel(x, y, width, 36);
         content.addChild(card);
         content.addChild(EsvoiceMutilWidgets.text(x + 7, y + 6,
                 Component.translatable(nameKey), color));
@@ -192,7 +192,7 @@ public final class EsvoiceVoiceChatScreen extends EsvoiceMutilScreen {
                 mapping::getTranslatedKeyMessage, () -> EsvoiceMutilWidgets.GOLD, true));
     }
 
-    private void buildAudio(GuiElement content, int width) {
+    private void buildAudio(EsVoiceGuiElement content, int width) {
         int x = 7;
         int w = width - 15;
         int y = 7;
@@ -275,18 +275,9 @@ public final class EsvoiceVoiceChatScreen extends EsvoiceMutilScreen {
         buildDeviceRows(content, x, y, w, false);
     }
 
-    private int buildDeviceRows(GuiElement content, int x, int y, int width, boolean microphone) {
-        List<String> devices = new ArrayList<>();
-        devices.add("");
-        try {
-            devices.addAll(microphone ? MicrophoneManager.deviceNames() : SoundManager.getAllSpeakers());
-        } catch (Throwable throwable) {
-            showMessage("gui.esvoice.device.error");
-        }
-        String selected = microphone
-                ? VoicechatClient.CLIENT_CONFIG.microphone.get()
-                : VoicechatClient.CLIENT_CONFIG.speaker.get();
-        for (String device : devices.stream().distinct().toList()) {
+    private int buildDeviceRows(EsVoiceGuiElement content, int x, int y, int width, boolean microphone) {
+        List<String> devices = cachedDevices(microphone);
+        for (String device : devices) {
             String visibleName = device.isBlank()
                     ? Component.translatable("gui.esvoice.device.default").getString()
                     : device;
@@ -298,16 +289,45 @@ public final class EsvoiceVoiceChatScreen extends EsvoiceMutilScreen {
         return y;
     }
 
-    private void buildVolumes(GuiElement content, int width) {
+    private List<String> cachedDevices(boolean microphone) {
+        List<String> existing = microphone ? cachedMicrophones : cachedSpeakers;
+        if (existing != null) {
+            return existing;
+        }
+        List<String> devices = new ArrayList<>();
+        devices.add("");
+        try {
+            devices.addAll(microphone ? MicrophoneManager.deviceNames() : SoundManager.getAllSpeakers());
+        } catch (Throwable throwable) {
+            showMessage("gui.esvoice.device.error");
+        }
+        List<String> distinct = devices.stream().distinct().toList();
+        if (microphone) {
+            cachedMicrophones = distinct;
+        } else {
+            cachedSpeakers = distinct;
+        }
+        return distinct;
+    }
+
+    private void buildVolumes(EsVoiceGuiElement content, int width) {
         int x = 7;
         int w = width - 15;
         int y = 7;
         List<FilterableRow> rows = new ArrayList<>();
+        int listTopY = y + 46;
 
         content.addChild(EsvoiceMutilWidgets.textField(x, y, w, 20, filter -> {
             String normalized = filter.toLowerCase(Locale.ROOT);
-            rows.forEach(row -> row.element.setVisible(
-                    normalized.isBlank() || row.searchText.contains(normalized)));
+            int nextY = listTopY;
+            for (FilterableRow row : rows) {
+                boolean match = normalized.isBlank() || row.searchText.contains(normalized);
+                row.element.setVisible(match);
+                if (match) {
+                    row.element.setY(nextY);
+                    nextY += 34;
+                }
+            }
         }));
         y += 30;
 
@@ -317,7 +337,7 @@ public final class EsvoiceVoiceChatScreen extends EsvoiceMutilScreen {
             sectionTitle(content, x, y, "gui.esvoice.volume.categories");
             y += 16;
             for (VolumeCategoryImpl category : categories) {
-                GuiElement row = volumeRow(w, y, category.getDisplayName(),
+                EsVoiceGuiElement row = volumeRow(w, y, category.getDisplayName(),
                         () -> VoicechatClient.CATEGORY_VOLUME_CONFIG.getVolume(category.getId()),
                         value -> VoicechatClient.CATEGORY_VOLUME_CONFIG.setVolume(
                                 category.getId(), round(value, 2), category.getSearchName()));
@@ -333,7 +353,7 @@ public final class EsvoiceVoiceChatScreen extends EsvoiceMutilScreen {
         for (Map.Entry<UUID, String> entry : players.entrySet()) {
             UUID id = entry.getKey();
             String name = entry.getValue();
-            GuiElement row = volumeRow(w, y, Component.literal(name),
+            EsVoiceGuiElement row = volumeRow(w, y, Component.literal(name),
                     () -> VoicechatClient.PLAYER_VOLUME_CONFIG.getVolume(id),
                     value -> VoicechatClient.PLAYER_VOLUME_CONFIG.setVolume(id, round(value, 2), name));
             content.addChild(row);
@@ -346,9 +366,9 @@ public final class EsvoiceVoiceChatScreen extends EsvoiceMutilScreen {
         }
     }
 
-    private GuiElement volumeRow(int width, int y, Component name, java.util.function.DoubleSupplier get,
+    private EsVoiceGuiElement volumeRow(int width, int y, Component name, java.util.function.DoubleSupplier get,
                                  java.util.function.DoubleConsumer set) {
-        GuiElement row = new GuiElement(7, y, width - 15, 29);
+        EsVoiceGuiElement row = new EsVoiceGuiElement(7, y, width - 15, 29);
         row.addChild(EsvoiceMutilWidgets.softPanel(0, 0, row.getWidth(), row.getHeight()));
         row.addChild(EsvoiceMutilWidgets.text(7, 10, name, EsvoiceMutilWidgets.TEXT));
         int sliderW = Math.max(120, row.getWidth() / 2);
@@ -364,14 +384,14 @@ public final class EsvoiceVoiceChatScreen extends EsvoiceMutilScreen {
         return row;
     }
 
-    private void buildKeys(GuiElement content, int width) {
+    private void buildKeys(EsVoiceGuiElement content, int width) {
         int x = 7;
         int w = width - 15;
         int y = 7;
         sectionTitle(content, x, y, "gui.esvoice.section.keys");
         y += 16;
         for (KeyMapping mapping : EsvoiceClientModEvents.ALL_KEYS) {
-            GuiElement row = new GuiElement(x, y, w, 25);
+            EsVoiceGuiElement row = new EsVoiceGuiElement(x, y, w, 25);
             row.addChild(EsvoiceMutilWidgets.text(5, 8,
                     Component.translatable(mapping.getName()), EsvoiceMutilWidgets.TEXT));
             int keyW = Math.max(100, w / 3);
@@ -385,7 +405,7 @@ public final class EsvoiceVoiceChatScreen extends EsvoiceMutilScreen {
                 Component.translatable("gui.esvoice.keybind.help"), EsvoiceMutilWidgets.DIM));
     }
 
-    private void buildAdvanced(GuiElement content, int width) {
+    private void buildAdvanced(EsVoiceGuiElement content, int width) {
         int x = 7;
         int w = width - 15;
         int y = 7;
@@ -494,14 +514,14 @@ public final class EsvoiceVoiceChatScreen extends EsvoiceMutilScreen {
                 () -> toggle(VoicechatClient.CLIENT_CONFIG.macosCheckMicrophonePermission));
     }
 
-    private int addToggleRow(GuiElement content, int x, int y, int width, String key,
+    private int addToggleRow(EsVoiceGuiElement content, int x, int y, int width, String key,
                              BooleanSupplier value, Runnable action) {
         content.addChild(EsvoiceMutilWidgets.toggle(x, y, width, 19,
                 () -> Component.translatable(key), value, action));
         return y + ROW_HEIGHT;
     }
 
-    private int addIntSlider(GuiElement content, int x, int y, int width, String key,
+    private int addIntSlider(EsVoiceGuiElement content, int x, int y, int width, String key,
                              ConfigEntry<Integer> entry) {
         int min = (int) rangedMin(entry, 0D);
         int max = (int) rangedMax(entry, Math.max(100D, entry.get() * 4D));
@@ -511,7 +531,7 @@ public final class EsvoiceVoiceChatScreen extends EsvoiceMutilScreen {
         return y + ROW_HEIGHT;
     }
 
-    private int addDoubleSlider(GuiElement content, int x, int y, int width, String key,
+    private int addDoubleSlider(EsVoiceGuiElement content, int x, int y, int width, String key,
                                 ConfigEntry<Double> entry, double fallbackMin,
                                 double fallbackMax, int decimals) {
         double min = rangedMin(entry, fallbackMin);
@@ -523,7 +543,7 @@ public final class EsvoiceVoiceChatScreen extends EsvoiceMutilScreen {
         return y + ROW_HEIGHT;
     }
 
-    private void sectionTitle(GuiElement content, int x, int y, String key) {
+    private void sectionTitle(EsVoiceGuiElement content, int x, int y, String key) {
         content.addChild(EsvoiceMutilWidgets.text(x, y,
                 Component.translatable(key), EsvoiceMutilWidgets.MUTED));
     }
@@ -682,18 +702,7 @@ public final class EsvoiceVoiceChatScreen extends EsvoiceMutilScreen {
     }
 
     private int audioDeviceCount() {
-        int count = 2;
-        try {
-            count += MicrophoneManager.deviceNames().size();
-        } catch (Throwable ignored) {
-            // The audio page will show its regular device error state.
-        }
-        try {
-            count += SoundManager.getAllSpeakers().size();
-        } catch (Throwable ignored) {
-            // The audio page will show its regular device error state.
-        }
-        return count;
+        return cachedDevices(true).size() + cachedDevices(false).size();
     }
 
     private Component connectionText() {
@@ -800,6 +809,6 @@ public final class EsvoiceVoiceChatScreen extends EsvoiceMutilScreen {
         }
     }
 
-    private record FilterableRow(GuiElement element, String searchText) {
+    private record FilterableRow(EsVoiceGuiElement element, String searchText) {
     }
 }

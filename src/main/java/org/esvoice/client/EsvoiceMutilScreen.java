@@ -3,11 +3,10 @@ package org.esvoice.client;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
-import se.mickelus.mutil.gui.GuiElement;
 
 abstract class EsvoiceMutilScreen extends Screen {
 
-    protected GuiElement root;
+    protected EsVoiceGuiElement root;
 
     protected EsvoiceMutilScreen(Component title) {
         super(title);
@@ -20,12 +19,12 @@ abstract class EsvoiceMutilScreen extends Screen {
     }
 
     protected final void rebuildMutilRoot() {
-        GuiElement newRoot = new GuiElement(0, 0, width, height);
+        EsVoiceGuiElement newRoot = new EsVoiceGuiElement(0, 0, width, height);
         buildMutilRoot(newRoot);
         root = newRoot;
     }
 
-    protected abstract void buildMutilRoot(GuiElement root);
+    protected abstract void buildMutilRoot(EsVoiceGuiElement root);
 
     @Override
     public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {

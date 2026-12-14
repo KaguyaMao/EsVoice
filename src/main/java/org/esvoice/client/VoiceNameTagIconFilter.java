@@ -3,19 +3,18 @@ package org.esvoice.client;
 import de.maxhenkel.voicechat.api.events.NameTagIconRenderEvent;
 import net.minecraft.client.Minecraft;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.scores.Team;
-import org.espetro.client.gui.ClientGameState;
-import org.espetro.team.TeamManager;
+import org.esradial.es.client.state.ClientBattlefieldView;
+import org.esradial.es.model.TeamSide;
 
 import java.util.UUID;
 
+/**
+ * 客户端名牌语音图标过滤：基于 EsRadial 共享状态视图隔离敌对阵营名牌语音指示器。
+ */
 public final class VoiceNameTagIconFilter {
-
-    private static final String ATTACK_TEAM = "ATTACK";
-    private static final String DEFEND_TEAM = "DEFEND";
-
-    private VoiceNameTagIconFilter() {
-    }
+    private VoiceNameTagIconFilter() { }
 
     public static void onNameTagIconRender(NameTagIconRenderEvent event) {
         if (!shouldRenderForLocalPlayer(event.getEntityId())) {
@@ -28,7 +27,6 @@ public final class VoiceNameTagIconFilter {
         if (minecraft.player == null || minecraft.level == null) {
             return false;
         }
-
         Player target = minecraft.level.getPlayerByUUID(targetId);
         if (target == null) {
             return false;
@@ -36,34 +34,24 @@ public final class VoiceNameTagIconFilter {
         if (target == minecraft.player || target.getUUID().equals(minecraft.player.getUUID())) {
             return true;
         }
-        // Lobby / hub: show speak icons for everyone so public mic is not faction-gated.
-        if (net.minecraft.world.level.Level.OVERWORLD.equals(minecraft.level.dimension())) {
+        // 大厅阶段全员可见，避免依赖硬编码维度
+        if (ClientBattlefieldView.phase().isLobbyLike() || Level.OVERWORLD.equals(minecraft.level.dimension())) {
             return true;
         }
-        return isSameEspetroTeam(minecraft.player, target);
+        return isSameTeam(minecraft.player, target);
     }
 
-    private static boolean isSameEspetroTeam(Player localPlayer, Player targetPlayer) {
-        String localScoreboardTeam = teamName(localPlayer.getTeam());
-        String targetScoreboardTeam = teamName(targetPlayer.getTeam());
-
-        if (isEspetroScoreboardTeam(localScoreboardTeam)) {
-            return localScoreboardTeam.equals(targetScoreboardTeam);
+    private static boolean isSameTeam(Player localPlayer, Player targetPlayer) {
+        TeamSide localSb = parseScoreboardTeam(localPlayer.getTeam());
+        TeamSide targetSb = parseScoreboardTeam(targetPlayer.getTeam());
+        if (localSb != null) {
+            return localSb == targetSb;
         }
-
-        String localEspetroTeam = ClientGameState.getPlayerTeam();
-        if (localEspetroTeam == null || targetScoreboardTeam == null) {
-            return false;
-        }
-        return ATTACK_TEAM.equals(localEspetroTeam) && TeamManager.ATTACK_TEAM_ID.equals(targetScoreboardTeam)
-                || DEFEND_TEAM.equals(localEspetroTeam) && TeamManager.DEFEND_TEAM_ID.equals(targetScoreboardTeam);
+        TeamSide localView = ClientBattlefieldView.localTeam();
+        return localView != null && localView == targetSb;
     }
 
-    private static String teamName(Team team) {
-        return team == null ? null : team.getName();
-    }
-
-    private static boolean isEspetroScoreboardTeam(String teamName) {
-        return TeamManager.ATTACK_TEAM_ID.equals(teamName) || TeamManager.DEFEND_TEAM_ID.equals(teamName);
+    private static TeamSide parseScoreboardTeam(Team team) {
+        return team == null ? null : TeamSide.parseNullable(team.getName());
     }
 }

@@ -12,43 +12,74 @@ import de.maxhenkel.voicechat.api.packets.StaticSoundPacket;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
-import org.espetro.api.EspetroAPI;
-import org.espetro.team.SquadManager;
+import net.minecraft.world.level.Level;
+import org.esradial.es.api.EsServices;
+import org.esradial.es.api.MatchContextService;
+import org.esradial.es.model.TeamSide;
 import org.esvoice.network.EsvoiceNetwork;
 import org.esvoice.network.VoiceModeAckPacket;
 import org.esvoice.network.VoiceSpeakingPacket;
+import org.esvoice.voice.VoiceRoutingPolicy.PlayerRouteSnapshot;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
-import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
-import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
+/**
+ * 线程安全的战术语音频道路由器。
+ *
+ * <p>核心并发设计：服务端主线程每 tick 通过 {@link #refreshSnapshots(MinecraftServer)}
+ * 原子更新 {@link #ROUTE_SNAPSHOTS}；Simple Voice Chat UDP 音频线程仅读取不可变快照，
+ * 绝不跨线程访问 Minecraft 实体/维度或直接发包，全部发包均切回主线程执行。</p>
+ */
 public final class VoiceChannelRouter {
-
-    private static final long HUD_REFRESH_MILLIS = 600L;
-    private static final long HUD_BURST_TIMEOUT_MILLIS = 1_300L;
+    static final long HUD_REFRESH_MILLIS = 600L;
+    static final long HUD_BURST_TIMEOUT_MILLIS = 1_300L;
     private static final int MAX_PENDING_FRAMES_PER_PLAYER = 10;
+
     private static final Component NOT_IN_SQUAD_MESSAGE = Component.literal("§c未加入小队");
     private static final Component COMMAND_DENIED_MESSAGE =
             Component.literal("§c只有小队队长和阵营指挥官可以使用指挥频道。");
+
     private static final Map<UUID, VoiceChannel> REQUESTED_CHANNELS = new ConcurrentHashMap<>();
     private static final Map<UUID, PendingRadioStream> PENDING_RADIO_STREAMS = new ConcurrentHashMap<>();
     private static final Map<UUID, SpeakerHudState> HUD_STATES = new ConcurrentHashMap<>();
-    // Accessed only from the Minecraft server thread.
-    private static final Map<UUID, PlayerRoute> PLAYER_ROUTES = new HashMap<>();
-    private static MinecraftServer routeCacheServer;
-    private static int routeCacheTick = Integer.MIN_VALUE;
+    /** 不可变快照表：仅由主线程写、UDP 音频线程无锁读。 */
+    private static final Map<UUID, PlayerRouteSnapshot> ROUTE_SNAPSHOTS = new ConcurrentHashMap<>();
 
-    private VoiceChannelRouter() {
-    }
+    private VoiceChannelRouter() { }
 
     public static void registerEvents(EventRegistration registration) {
         registration.registerEvent(VoicechatServerStartedEvent.class, VoiceChannelRouter::onServerStarted);
         registration.registerEvent(MicrophonePacketEvent.class, VoiceChannelRouter::onMicrophonePacket, 100);
         registration.registerEvent(EntitySoundPacketEvent.class, VoiceChannelRouter::onPublicSoundPacket, -100);
+    }
+
+    /**
+     * 在服务端主线程每 tick 刷新在线玩家的不可变路由快照，同时清理离线残留条目。
+     */
+    public static void refreshSnapshots(MinecraftServer server) {
+        var matchCtx = EsServices.find(MatchContextService.class).orElse(null);
+        boolean globalLobby = matchCtx != null && matchCtx.currentPhase().isLobbyLike();
+
+        Set<UUID> online = new HashSet<>();
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            UUID id = player.getUUID();
+            online.add(id);
+            TeamSide team = matchCtx != null ? matchCtx.playerTeam(id) : null;
+            int squadId = matchCtx != null ? matchCtx.playerSquadId(id) : VoiceRoutingPolicy.NO_SQUAD;
+            boolean cmdAuth = matchCtx != null && (matchCtx.isSquadLeader(id) || matchCtx.isCommander(id));
+            boolean inHub = globalLobby || (matchCtx == null && Level.OVERWORLD.equals(player.level().dimension()))
+                    || (matchCtx != null && matchCtx.activeBattlefieldDimension() != null
+                    && !matchCtx.activeBattlefieldDimension().equals(player.level().dimension()));
+            ROUTE_SNAPSHOTS.put(id, new PlayerRouteSnapshot(
+                    id, player.getName().getString(), team, squadId, cmdAuth, inHub, player.isSpectator()));
+        }
+        ROUTE_SNAPSHOTS.keySet().retainAll(online);
     }
 
     public static VoiceChannel setRequestedChannel(ServerPlayer player, VoiceChannel channel) {
@@ -57,12 +88,12 @@ public final class VoiceChannelRouter {
             REQUESTED_CHANNELS.remove(player.getUUID());
             return VoiceChannel.PUBLIC;
         }
-
-        if (requestedChannel == VoiceChannel.SQUAD && getPlayerSquadId(player.getUUID()) == SquadManager.NO_SQUAD) {
+        PlayerRouteSnapshot snapshot = snapshotOrResolveOnMainThread(player);
+        if (requestedChannel == VoiceChannel.SQUAD && !VoiceRoutingPolicy.canUseChannel(snapshot, VoiceChannel.SQUAD)) {
             denyRadio(player, NOT_IN_SQUAD_MESSAGE);
             return VoiceChannel.PUBLIC;
         }
-        if (requestedChannel == VoiceChannel.COMMAND && !isCommandAuthorized(player.getUUID())) {
+        if (requestedChannel == VoiceChannel.COMMAND && !VoiceRoutingPolicy.canUseChannel(snapshot, VoiceChannel.COMMAND)) {
             denyRadio(player, COMMAND_DENIED_MESSAGE);
             return VoiceChannel.PUBLIC;
         }
@@ -79,26 +110,21 @@ public final class VoiceChannelRouter {
         }
         HUD_STATES.remove(playerId);
         HUD_STATES.values().forEach(state -> state.removeListener(playerId));
-        PLAYER_ROUTES.remove(playerId);
+        ROUTE_SNAPSHOTS.remove(playerId);
     }
 
-    /** Clears all routing state (match end / battlefield teardown). */
     public static void clearAll() {
         REQUESTED_CHANNELS.clear();
         PENDING_RADIO_STREAMS.values().forEach(PendingRadioStream::close);
         PENDING_RADIO_STREAMS.clear();
         HUD_STATES.clear();
-        PLAYER_ROUTES.clear();
-        routeCacheServer = null;
-        routeCacheTick = Integer.MIN_VALUE;
+        ROUTE_SNAPSHOTS.clear();
     }
 
     private static void onServerStarted(VoicechatServerStartedEvent event) {
         clearAll();
-        registerCategory(event.getVoicechat(), VoiceChannel.SQUAD,
-                "班组小队频道", "同一班组小队的无线语音");
-        registerCategory(event.getVoicechat(), VoiceChannel.COMMAND,
-                "指挥频道", "本阵营指挥官和小队队长的无线语音");
+        registerCategory(event.getVoicechat(), VoiceChannel.SQUAD, "班组小队频道", "同一班组小队的无线语音");
+        registerCategory(event.getVoicechat(), VoiceChannel.COMMAND, "指挥频道", "本阵营指挥官和小队队长的无线语音");
     }
 
     private static void registerCategory(VoicechatServerApi api, VoiceChannel channel,
@@ -110,6 +136,7 @@ public final class VoiceChannelRouter {
                 .build());
     }
 
+    /** 运行在 SVC UDP 音频线程：仅读取不可变快照，切回服务端主线程转发。 */
     private static void onMicrophonePacket(MicrophonePacketEvent event) {
         VoicechatConnection senderConnection = event.getSenderConnection();
         if (senderConnection == null
@@ -117,164 +144,141 @@ public final class VoiceChannelRouter {
             return;
         }
 
-        VoiceChannel channel = REQUESTED_CHANNELS.getOrDefault(sender.getUUID(), VoiceChannel.PUBLIC);
         byte[] opusAudio = event.getPacket().getOpusEncodedData();
         if (opusAudio.length == 0) {
             return;
         }
-
         MinecraftServer server = sender.getServer();
         if (server == null) {
             return;
         }
 
         UUID senderId = sender.getUUID();
+        VoiceChannel channel = REQUESTED_CHANNELS.getOrDefault(senderId, VoiceChannel.PUBLIC);
+        PlayerRouteSnapshot snapshot = ROUTE_SNAPSHOTS.get(senderId);
+
         PendingRadioStream stream = PENDING_RADIO_STREAMS.computeIfAbsent(senderId,
                 ignored -> new PendingRadioStream(server, event.getVoicechat(), senderId));
 
         if (channel.isRadio()) {
-            // Wireless transmissions must never fall through to proximity chat.
             event.cancel();
             stream.enqueue(event.getPacket(), channel, opusAudio);
             return;
         }
 
-        // Hub (overworld) public mic is always open to every player in the lobby,
-        // not gated by Espetro faction or proximity. Spectators also need our path
-        // because SVC defaults spectator_interaction=false under MatchHold.
-        if (isHub(sender) || sender.isSpectator()) {
+        if (snapshot != null && (snapshot.inHub() || snapshot.spectator())) {
             event.cancel();
             stream.enqueue(event.getPacket(), VoiceChannel.PUBLIC, opusAudio);
         }
     }
 
-    private static void routeRadioPacket(MinecraftServer server, VoicechatServerApi api, UUID senderId,
-                                         VoiceChannel channel, StaticSoundPacket packet) {
+    /** 运行在 SVC UDP 音频线程：仅使用不可变快照判断阵营隔离，HUD 通知切回主线程发包。 */
+    private static void onPublicSoundPacket(EntitySoundPacketEvent event) {
+        if (event.isCancelled() || !SoundPacketEvent.SOURCE_PROXIMITY.equals(event.getSource())
+                || event.getPacket().getOpusEncodedData().length == 0) {
+            return;
+        }
+        VoicechatConnection senderConnection = event.getSenderConnection();
+        VoicechatConnection receiverConnection = event.getReceiverConnection();
+        if (senderConnection == null || receiverConnection == null
+                || !(senderConnection.getPlayer().getPlayer() instanceof ServerPlayer sender)
+                || !(receiverConnection.getPlayer().getPlayer() instanceof ServerPlayer listener)) {
+            return;
+        }
+
+        UUID senderId = sender.getUUID();
+        UUID listenerId = listener.getUUID();
+        PlayerRouteSnapshot senderSnap = ROUTE_SNAPSHOTS.get(senderId);
+        PlayerRouteSnapshot listenerSnap = ROUTE_SNAPSHOTS.get(listenerId);
+
+        if (!VoiceRoutingPolicy.canHearProximity(senderSnap, listenerSnap)) {
+            event.cancel();
+            return;
+        }
+
+        MinecraftServer server = sender.getServer();
+        if (server != null) {
+            String speakerName = senderSnap != null ? senderSnap.displayName() : null;
+            scheduleHudNotify(server, listenerId, senderId, speakerName, VoiceChannel.PUBLIC);
+        }
+    }
+
+    private static void routeRadioPacketOnMainThread(MinecraftServer server, VoicechatServerApi api,
+                                                     UUID senderId, VoiceChannel channel, StaticSoundPacket packet) {
         ServerPlayer sender = server.getPlayerList().getPlayer(senderId);
         if (sender == null) {
             return;
         }
-
-        refreshPlayerRoutes(server, api);
-        PlayerRoute senderRoute = PLAYER_ROUTES.get(senderId);
-        if (senderRoute == null) {
-            return;
-        }
-
+        PlayerRouteSnapshot senderSnap = snapshotOrResolveOnMainThread(sender);
         if (channel == VoiceChannel.PUBLIC) {
-            routePublicPacket(server, api, sender, senderRoute, packet);
+            routePublicPacket(server, api, sender, senderSnap, packet);
             return;
         }
-
-        if (channel == VoiceChannel.SQUAD) {
-            routeSquadPacket(server, api, sender, senderRoute, packet);
-            return;
-        }
-
-        // COMMAND
-        String senderTeam = senderRoute.team;
-        if (senderTeam == null) {
-            return;
-        }
-        if (!senderRoute.commandAuthorized) {
-            stopDeniedRadio(sender, COMMAND_DENIED_MESSAGE);
+        if (!VoiceRoutingPolicy.canUseChannel(senderSnap, channel)) {
+            stopDeniedRadio(sender, channel == VoiceChannel.SQUAD ? NOT_IN_SQUAD_MESSAGE : COMMAND_DENIED_MESSAGE);
             return;
         }
 
         for (ServerPlayer listener : server.getPlayerList().getPlayers()) {
-            PlayerRoute listenerRoute = PLAYER_ROUTES.get(listener.getUUID());
-            if (listener == sender || listenerRoute == null
-                    || !Objects.equals(senderTeam, listenerRoute.team)
-                    || !listenerRoute.commandAuthorized) {
+            PlayerRouteSnapshot listenerSnap = snapshotOrResolveOnMainThread(listener);
+            if (!VoiceRoutingPolicy.canReceiveRadio(senderSnap, listenerSnap, channel)) {
                 continue;
             }
-
-            VoicechatConnection connection = listenerRoute.connection;
+            VoicechatConnection connection = api.getConnectionOf(listener.getUUID());
             if (connection == null || !connection.isConnected() || connection.isDisabled()) {
                 continue;
             }
-
             api.sendStaticSoundPacketTo(connection, packet);
-            notifyHud(listener, sender, VoiceChannel.COMMAND);
+            notifyHudOnMainThread(listener, senderId, senderSnap.displayName(), channel);
         }
     }
 
     private static void routePublicPacket(MinecraftServer server, VoicechatServerApi api, ServerPlayer sender,
-                                          PlayerRoute senderRoute, StaticSoundPacket packet) {
-        boolean hub = isHub(sender);
-        String senderTeam = senderRoute.team;
+                                          PlayerRouteSnapshot senderSnap, StaticSoundPacket packet) {
         double range = Math.max(1.0D, api.getBroadcastRange());
         double rangeSq = range * range;
-        // Spectators should still be audible at their camera position; use eye height.
-        double senderX = sender.getX();
-        double senderY = sender.getEyeY();
-        double senderZ = sender.getZ();
+        double sx = sender.getX();
+        double sy = sender.getEyeY();
+        double sz = sender.getZ();
 
         for (ServerPlayer listener : server.getPlayerList().getPlayers()) {
             if (listener == sender || listener.level() != sender.level()) {
                 continue;
             }
-            // Lobby: every player in the hub dimension hears public mic, no range/team gate.
-            if (!hub) {
-                if (listener.distanceToSqr(senderX, senderY, senderZ) > rangeSq) {
+            PlayerRouteSnapshot listenerSnap = snapshotOrResolveOnMainThread(listener);
+            if (!senderSnap.inHub()) {
+                if (listener.distanceToSqr(sx, sy, sz) > rangeSq) {
                     continue;
                 }
-
-                PlayerRoute listenerRoute = PLAYER_ROUTES.get(listener.getUUID());
-                if (listenerRoute == null) {
-                    continue;
-                }
-                // Same-faction only when both sides have a faction. Unassigned players
-                // still hear each other so voice is not muted by missing Espetro state.
-                if (senderTeam != null && listenerRoute.team != null
-                        && !Objects.equals(senderTeam, listenerRoute.team)) {
+                if (!VoiceRoutingPolicy.canHearProximity(senderSnap, listenerSnap)) {
                     continue;
                 }
             }
-
-            PlayerRoute listenerRoute = PLAYER_ROUTES.get(listener.getUUID());
-            VoicechatConnection connection = listenerRoute != null
-                    ? listenerRoute.connection
-                    : api.getConnectionOf(listener.getUUID());
+            VoicechatConnection connection = api.getConnectionOf(listener.getUUID());
             if (connection == null || !connection.isConnected() || connection.isDisabled()) {
                 continue;
             }
-
             api.sendStaticSoundPacketTo(connection, packet);
-            notifyHud(listener, sender, VoiceChannel.PUBLIC);
+            notifyHudOnMainThread(listener, sender.getUUID(), senderSnap.displayName(), VoiceChannel.PUBLIC);
         }
     }
 
-    /** Espetro hub / lobby lives in the overworld; battlefield maps use other dimensions. */
-    private static boolean isHub(ServerPlayer player) {
-        return player != null && player.level() != null
-                && net.minecraft.world.level.Level.OVERWORLD.equals(player.level().dimension());
-    }
-
-    private static void routeSquadPacket(MinecraftServer server, VoicechatServerApi api, ServerPlayer sender,
-                                         PlayerRoute senderRoute, StaticSoundPacket packet) {
-        int senderSquad = senderRoute.squadId;
-        if (senderSquad == SquadManager.NO_SQUAD) {
-            stopDeniedRadio(sender, NOT_IN_SQUAD_MESSAGE);
-            return;
+    private static PlayerRouteSnapshot snapshotOrResolveOnMainThread(ServerPlayer player) {
+        PlayerRouteSnapshot existing = ROUTE_SNAPSHOTS.get(player.getUUID());
+        if (existing != null) {
+            return existing;
         }
-
-        for (ServerPlayer listener : server.getPlayerList().getPlayers()) {
-            PlayerRoute listenerRoute = PLAYER_ROUTES.get(listener.getUUID());
-            if (listener == sender || listenerRoute == null
-                    || !Objects.equals(senderRoute.team, listenerRoute.team)
-                    || listenerRoute.squadId != senderSquad) {
-                continue;
-            }
-
-            VoicechatConnection connection = listenerRoute.connection;
-            if (connection == null || !connection.isConnected() || connection.isDisabled()) {
-                continue;
-            }
-
-            api.sendStaticSoundPacketTo(connection, packet);
-            notifyHud(listener, sender, VoiceChannel.SQUAD);
-        }
+        var matchCtx = EsServices.find(MatchContextService.class).orElse(null);
+        UUID id = player.getUUID();
+        TeamSide team = matchCtx != null ? matchCtx.playerTeam(id) : null;
+        int squadId = matchCtx != null ? matchCtx.playerSquadId(id) : VoiceRoutingPolicy.NO_SQUAD;
+        boolean cmdAuth = matchCtx != null && (matchCtx.isSquadLeader(id) || matchCtx.isCommander(id));
+        boolean inHub = (matchCtx != null && matchCtx.currentPhase().isLobbyLike())
+                || (matchCtx == null && Level.OVERWORLD.equals(player.level().dimension()));
+        PlayerRouteSnapshot built = new PlayerRouteSnapshot(
+                id, player.getName().getString(), team, squadId, cmdAuth, inHub, player.isSpectator());
+        ROUTE_SNAPSHOTS.put(id, built);
+        return built;
     }
 
     private static void denyRadio(ServerPlayer player, Component message) {
@@ -287,85 +291,36 @@ public final class VoiceChannelRouter {
         EsvoiceNetwork.acknowledgeMode(player, new VoiceModeAckPacket(VoiceChannel.PUBLIC));
     }
 
-    private static String getPlayerTeam(ServerPlayer player) {
-        return EspetroAPI.getPlayerTeam(player);
-    }
-
-    private static int getPlayerSquadId(UUID playerId) {
-        return EspetroAPI.getPlayerSquadId(playerId);
-    }
-
-    private static boolean isCommandAuthorized(UUID playerId) {
-        return SquadManager.getInstance().isSquadLeader(playerId) || EspetroAPI.isCommander(playerId);
-    }
-
-    private static void refreshPlayerRoutes(MinecraftServer server, VoicechatServerApi api) {
-        int currentTick = server.getTickCount();
-        if (routeCacheServer == server && routeCacheTick == currentTick) {
-            return;
-        }
-
-        if (routeCacheServer != server) {
-            PLAYER_ROUTES.clear();
-            routeCacheServer = server;
-        }
-        routeCacheTick = currentTick;
-
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-            UUID playerId = player.getUUID();
-            String team = getPlayerTeam(player);
-            int squadId = getPlayerSquadId(playerId);
-            boolean squadLeader = SquadManager.getInstance().isSquadLeader(playerId);
-            boolean commander = EspetroAPI.isCommander(playerId);
-            PlayerRoute route = PLAYER_ROUTES.computeIfAbsent(playerId, ignored -> new PlayerRoute());
-            route.team = team;
-            route.squadId = squadId;
-            route.squadLeader = squadLeader;
-            route.commander = commander;
-            route.commandAuthorized = squadLeader || commander;
-            route.connection = api.getConnectionOf(playerId);
-        }
-    }
-
-    private static void onPublicSoundPacket(EntitySoundPacketEvent event) {
-        if (event.isCancelled() || !SoundPacketEvent.SOURCE_PROXIMITY.equals(event.getSource())
-                || event.getPacket().getOpusEncodedData().length == 0) {
-            return;
-        }
-
-        VoicechatConnection senderConnection = event.getSenderConnection();
-        VoicechatConnection receiverConnection = event.getReceiverConnection();
-        if (senderConnection == null || receiverConnection == null
-                || !(senderConnection.getPlayer().getPlayer() instanceof ServerPlayer sender)
-                || !(receiverConnection.getPlayer().getPlayer() instanceof ServerPlayer listener)) {
-            return;
-        }
-        // Hub public proximity (if any packet still uses the default path) is open to everyone.
-        if (isHub(sender) || isHub(listener)) {
-            notifyHud(listener, sender, VoiceChannel.PUBLIC);
-            return;
-        }
-        String senderTeam = getPlayerTeam(sender);
-        String listenerTeam = getPlayerTeam(listener);
-        // Enemy factions never hear each other. Missing team is allowed so unassigned
-        // players are not effectively muted by Espetro state.
-        if (senderTeam != null && listenerTeam != null && !Objects.equals(senderTeam, listenerTeam)) {
-            event.cancel();
-            return;
-        }
-        notifyHud(listener, sender, VoiceChannel.PUBLIC);
-    }
-
-    private static void notifyHud(ServerPlayer listener, ServerPlayer speaker, VoiceChannel channel) {
+    private static void scheduleHudNotify(MinecraftServer server, UUID listenerId, UUID speakerId,
+                                          String speakerName, VoiceChannel channel) {
         long now = System.currentTimeMillis();
-        UUID speakerId = speaker.getUUID();
+        SpeakerHudState speakerState = HUD_STATES.computeIfAbsent(speakerId, ignored -> new SpeakerHudState());
+        HudNotification notification = speakerState.notificationFor(listenerId, channel, now);
+        if (notification == HudNotification.NONE) {
+            return;
+        }
+        String sentName = notification == HudNotification.NEW_BURST ? speakerName : null;
+        server.execute(() -> {
+            ServerPlayer listener = server.getPlayerList().getPlayer(listenerId);
+            if (listener != null) {
+                String finalName = sentName;
+                if (notification == HudNotification.NEW_BURST && finalName == null) {
+                    ServerPlayer sp = server.getPlayerList().getPlayer(speakerId);
+                    finalName = sp != null ? sp.getName().getString() : null;
+                }
+                EsvoiceNetwork.sendSpeaking(listener, new VoiceSpeakingPacket(speakerId, finalName, channel));
+            }
+        });
+    }
+
+    private static void notifyHudOnMainThread(ServerPlayer listener, UUID speakerId,
+                                              String speakerName, VoiceChannel channel) {
+        long now = System.currentTimeMillis();
         SpeakerHudState speakerState = HUD_STATES.computeIfAbsent(speakerId, ignored -> new SpeakerHudState());
         HudNotification notification = speakerState.notificationFor(listener.getUUID(), channel, now);
         if (notification != HudNotification.NONE) {
-            String speakerName = notification == HudNotification.NEW_BURST
-                    ? speaker.getName().getString()
-                    : null;
-            EsvoiceNetwork.sendSpeaking(listener, new VoiceSpeakingPacket(speakerId, speakerName, channel));
+            String sentName = notification == HudNotification.NEW_BURST ? speakerName : null;
+            EsvoiceNetwork.sendSpeaking(listener, new VoiceSpeakingPacket(speakerId, sentName, channel));
         }
     }
 
@@ -374,10 +329,8 @@ public final class VoiceChannelRouter {
                 .getBytes(StandardCharsets.UTF_8));
     }
 
-    private enum HudNotification {
-        NONE,
-        REFRESH,
-        NEW_BURST
+    enum HudNotification {
+        NONE, REFRESH, NEW_BURST
     }
 
     private static final class SpeakerHudState {
@@ -393,11 +346,11 @@ public final class VoiceChannelRouter {
         }
     }
 
-    private static final class ListenerHudState {
+    static final class ListenerHudState {
         private final long[] lastAudioMillis = new long[VoiceChannel.values().length];
         private final long[] lastNotificationMillis = new long[VoiceChannel.values().length];
 
-        private synchronized HudNotification notificationFor(VoiceChannel channel, long now) {
+        synchronized HudNotification notificationFor(VoiceChannel channel, long now) {
             int index = channel.ordinal();
             long previousAudio = lastAudioMillis[index];
             boolean newBurst = previousAudio == 0L || now - previousAudio >= HUD_BURST_TIMEOUT_MILLIS;
@@ -411,17 +364,7 @@ public final class VoiceChannelRouter {
         }
     }
 
-    private static final class PlayerRoute {
-        private String team;
-        private int squadId = SquadManager.NO_SQUAD;
-        private boolean commandAuthorized;
-        private boolean squadLeader;
-        private boolean commander;
-        private VoicechatConnection connection;
-    }
-
-    private record RadioFrame(VoiceChannel channel, StaticSoundPacket packet) {
-    }
+    private record RadioFrame(VoiceChannel channel, StaticSoundPacket packet) { }
 
     private static final class PendingRadioStream implements Runnable {
         private final MinecraftServer server;
@@ -451,7 +394,6 @@ public final class VoiceChannelRouter {
             };
             var builder = microphonePacket.staticSoundPacketBuilder()
                     .channelId(streamChannelId)
-                    // The voice-chat event owns its input array; queued frames need an independent lifetime.
                     .opusEncodedData(opusAudio.clone());
             String category = channel.getCategoryId();
             if (category != null && !category.isEmpty()) {
@@ -464,8 +406,6 @@ public final class VoiceChannelRouter {
                     return;
                 }
                 if (frames.size() >= MAX_PENDING_FRAMES_PER_PLAYER) {
-                    // Old audio is no longer useful after this much main-thread delay. Keeping it would
-                    // increase both latency and heap pressure while the server is already overloaded.
                     frames.removeFirst();
                 }
                 frames.addLast(new RadioFrame(channel, radioPacket));
@@ -489,7 +429,7 @@ public final class VoiceChannelRouter {
                         return;
                     }
                 }
-                routeRadioPacket(server, api, senderId, frame.channel, frame.packet);
+                routeRadioPacketOnMainThread(server, api, senderId, frame.channel, frame.packet);
             }
         }
 

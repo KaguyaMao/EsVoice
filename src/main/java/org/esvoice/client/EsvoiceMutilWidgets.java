@@ -6,7 +6,6 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.network.chat.Component;
 import org.lwjgl.glfw.GLFW;
-import se.mickelus.mutil.gui.GuiElement;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -151,7 +150,7 @@ final class EsvoiceMutilWidgets {
         }
     }
 
-    static final class Panel extends GuiElement {
+    static final class Panel extends EsVoiceGuiElement {
         private final int color;
         private final int borderColor;
 
@@ -175,7 +174,7 @@ final class EsvoiceMutilWidgets {
         }
     }
 
-    static class DynamicText extends GuiElement {
+    static class DynamicText extends EsVoiceGuiElement {
         private final Supplier<Component> value;
         private final Supplier<Integer> color;
         private final boolean centered;
@@ -204,7 +203,7 @@ final class EsvoiceMutilWidgets {
         }
     }
 
-    static class ActionButton extends GuiElement {
+    static class ActionButton extends EsVoiceGuiElement {
         private final Supplier<Component> label;
         private final Runnable action;
         protected BooleanSupplier enabled = () -> true;
@@ -310,7 +309,7 @@ final class EsvoiceMutilWidgets {
         }
     }
 
-    static final class Slider extends GuiElement {
+    static final class Slider extends EsVoiceGuiElement {
         private final double min;
         private final double max;
         private final DoubleSupplier source;
@@ -393,7 +392,7 @@ final class EsvoiceMutilWidgets {
         }
     }
 
-    static final class VerticalScroll extends GuiElement {
+    static final class VerticalScroll extends EsVoiceGuiElement {
         private int contentHeight;
         private int offset;
 
@@ -439,8 +438,8 @@ final class EsvoiceMutilWidgets {
             int by = parentY + getY();
             boolean inside = isVisible() && mouseX >= bx && mouseX < bx + getWidth()
                     && mouseY >= by && mouseY < by + getHeight();
-            hasFocus = inside;
-            for (GuiElement child : elements) {
+            setFocused(inside);
+            for (EsVoiceGuiElement child : getChildren()) {
                 if (inside) {
                     child.updateFocusState(bx, by - offset, mouseX, mouseY);
                 } else {
@@ -462,7 +461,7 @@ final class EsvoiceMutilWidgets {
         }
     }
 
-    static final class TextField extends GuiElement {
+    static final class TextField extends EsVoiceGuiElement {
         private final Consumer<String> changed;
         private final Component placeholder;
         private final StringBuilder value = new StringBuilder();
@@ -529,7 +528,7 @@ final class EsvoiceMutilWidgets {
         }
     }
 
-    static final class KeybindButton extends GuiElement {
+    static final class KeybindButton extends EsVoiceGuiElement {
         private final KeyMapping mapping;
         private boolean capturing;
 

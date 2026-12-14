@@ -13,7 +13,6 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
-import se.mickelus.mutil.gui.GuiElement;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -39,7 +38,7 @@ public final class EsvoiceTutorialScreen extends EsvoiceMutilScreen {
     }
 
     @Override
-    protected void buildMutilRoot(GuiElement root) {
+    protected void buildMutilRoot(EsVoiceGuiElement root) {
         int panelW = Math.min(560, Math.max(296, width - 16));
         int panelH = Math.min(350, Math.max(210, height - 16));
         int panelX = (width - panelW) / 2;
@@ -71,7 +70,7 @@ public final class EsvoiceTutorialScreen extends EsvoiceMutilScreen {
                 step == Step.FINISH ? this::finish : this::next));
     }
 
-    private void buildStep(GuiElement root, int x, int y, int width, int height) {
+    private void buildStep(EsVoiceGuiElement root, int x, int y, int width, int height) {
         root.addChild(EsvoiceMutilWidgets.centeredText(x, y, width,
                 Component.translatable(step.titleKey), EsvoiceMutilWidgets.MUTED));
         switch (step) {
@@ -83,14 +82,14 @@ public final class EsvoiceTutorialScreen extends EsvoiceMutilScreen {
         }
     }
 
-    private void buildIntroduction(GuiElement root, int x, int y, int width) {
+    private void buildIntroduction(EsVoiceGuiElement root, int x, int y, int width) {
         tutorialLine(root, x, y, width, "tutorial.esvoice.intro.1", EsvoiceMutilWidgets.TEXT);
         tutorialLine(root, x, y + 25, width, "tutorial.esvoice.intro.2", EsvoiceMutilWidgets.SQUAD_BLUE);
         tutorialLine(root, x, y + 50, width, "tutorial.esvoice.intro.3", EsvoiceMutilWidgets.GOLD);
         tutorialLine(root, x, y + 82, width, "tutorial.esvoice.intro.tip", EsvoiceMutilWidgets.DIM);
     }
 
-    private void buildDevices(GuiElement root, int x, int y, int width) {
+    private void buildDevices(EsVoiceGuiElement root, int x, int y, int width) {
         tutorialLine(root, x, y, width, "tutorial.esvoice.devices.help", EsvoiceMutilWidgets.DIM);
         root.addChild(EsvoiceMutilWidgets.button(x, y + 34, width, 22,
                 () -> Component.translatable("tutorial.esvoice.devices.microphone",
@@ -103,7 +102,7 @@ public final class EsvoiceTutorialScreen extends EsvoiceMutilScreen {
         tutorialLine(root, x, y + 102, width, "tutorial.esvoice.devices.tip", EsvoiceMutilWidgets.DIM);
     }
 
-    private void buildMicrophone(GuiElement root, int x, int y, int width) {
+    private void buildMicrophone(EsVoiceGuiElement root, int x, int y, int width) {
         root.addChild(EsvoiceMutilWidgets.button(x, y, width, 22,
                 () -> Component.translatable("tutorial.esvoice.activation",
                         VoicechatClient.CLIENT_CONFIG.microphoneActivationType.get().getText()),
@@ -122,7 +121,7 @@ public final class EsvoiceTutorialScreen extends EsvoiceMutilScreen {
                                 VoicechatClient.CLIENT_CONFIG.microphoneGain.get()))));
     }
 
-    private void buildKeys(GuiElement root, int x, int y, int width, int height) {
+    private void buildKeys(EsVoiceGuiElement root, int x, int y, int width, int height) {
         KeyMapping[] mappings = EsvoiceClientModEvents.ALL_KEYS;
         int columns = width >= 430 ? 2 : 1;
         int columnWidth = (width - (columns - 1) * 8) / columns;
@@ -143,7 +142,7 @@ public final class EsvoiceTutorialScreen extends EsvoiceMutilScreen {
         }
     }
 
-    private void buildFinish(GuiElement root, int x, int y, int width) {
+    private void buildFinish(EsVoiceGuiElement root, int x, int y, int width) {
         boolean connected = ClientManager.getClient() != null
                 && ClientManager.getClient().getConnection() != null;
         tutorialLine(root, x, y, width, connected
@@ -162,7 +161,7 @@ public final class EsvoiceTutorialScreen extends EsvoiceMutilScreen {
                 EsvoiceMutilWidgets.DIM);
     }
 
-    private void tutorialLine(GuiElement root, int x, int y, int width, String key, int color) {
+    private void tutorialLine(EsVoiceGuiElement root, int x, int y, int width, String key, int color) {
         root.addChild(EsvoiceMutilWidgets.centeredText(x, y, width,
                 Component.translatable(key), color));
     }
