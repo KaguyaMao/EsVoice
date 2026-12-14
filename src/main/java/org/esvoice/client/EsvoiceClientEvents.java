@@ -19,7 +19,6 @@ public final class EsvoiceClientEvents {
 
     private static UUID cachedPlayerId;
     private static String cachedPlayerName;
-    private static boolean tutorialShownThisConnection;
 
     private EsvoiceClientEvents() {
     }
@@ -46,13 +45,7 @@ public final class EsvoiceClientEvents {
         boolean hudClicked = EsvoiceClientModEvents.TOGGLE_HUD.consumeClick();
         boolean recordingClicked = EsvoiceClientModEvents.TOGGLE_RECORDING.consumeClick();
 
-        if (!connected) {
-            tutorialShownThisConnection = false;
-        } else if (voiceConnected && minecraft.screen == null && !tutorialShownThisConnection
-                && VoicechatClient.CLIENT_CONFIG != null && !EsvoiceTutorialScreen.isFinished()) {
-            tutorialShownThisConnection = true;
-            minecraft.setScreen(new EsvoiceTutorialScreen(null, false));
-        } else if (minecraft.screen == null && settingsClicked) {
+        if (connected && minecraft.screen == null && settingsClicked) {
             minecraft.setScreen(new EsvoiceVoiceChatScreen());
         }
 

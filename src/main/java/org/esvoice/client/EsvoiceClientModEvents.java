@@ -22,7 +22,7 @@ public final class EsvoiceClientModEvents {
     public static final KeyMapping VOICE_SETTINGS = new KeyMapping(
             "key.esvoice.voice_settings", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_O, "key.categories.esvoice");
     public static final KeyMapping MUTE_MICROPHONE = new KeyMapping(
-            "key.esvoice.mute_microphone", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_M, "key.categories.esvoice");
+            "key.esvoice.mute_microphone", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_UNKNOWN, "key.categories.esvoice");
     public static final KeyMapping DISABLE_VOICE = new KeyMapping(
             "key.esvoice.disable_voice", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_N, "key.categories.esvoice");
     public static final KeyMapping TOGGLE_HUD = new KeyMapping(

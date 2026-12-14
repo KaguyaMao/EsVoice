@@ -8,6 +8,7 @@ import net.minecraft.client.multiplayer.PlayerInfo;
 import net.minecraft.client.resources.DefaultPlayerSkin;
 import net.minecraft.resources.ResourceLocation;
 import org.esvoice.voice.VoiceChannel;
+import org.espetro.client.gui.TacticalHud;
 
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -31,8 +32,16 @@ public final class VoiceSpeakerHud {
     private static final int GAP_ABOVE_CHAT = 3;
     private static final int PUBLIC_BLUE = 0xFF55AAFF;
     private static final int SQUAD_GREEN = 0xFF55FF55;
-    private static final int COMMAND_PURPLE = 0xFFAA55FF;
+    private static final int COMMAND_YELLOW = 0xFFFFD45C;
     private static final Map<UUID, SpeakerEntry> ACTIVE_SPEAKERS = new LinkedHashMap<>();
+
+    private static boolean dirty = true;
+    private static long nextExpiry = Long.MAX_VALUE;
+    private static UUID visibleTo;
+    private static boolean includeSelf;
+    private static net.minecraft.locale.Language measuredLanguage;
+    private static List<SpeakerEntry> visible = List.of();
+    private static List<TacticalHud.Speaker> tactical = List.of();
 
     private VoiceSpeakerHud() {
     }
@@ -54,35 +63,58 @@ public final class VoiceSpeakerHud {
             String resolvedName = speakerName != null ? speakerName : resolveName(speakerId);
             entry = new SpeakerEntry(speakerId, resolvedName);
             ACTIVE_SPEAKERS.put(speakerId, entry);
-        } else if (speakerName != null) {
+            dirty = true;
+        } else if (speakerName != null && !speakerName.equals(entry.name)) {
+            dirty = true;
             entry.name = speakerName;
         }
+        if (entry.channel != channel || forceVisible && !entry.forceVisible) dirty = true;
         entry.channel = channel;
         entry.forceVisible |= forceVisible;
         entry.expiresAt = System.currentTimeMillis() + DISPLAY_MILLIS;
+        nextExpiry = Math.min(nextExpiry, entry.expiresAt);
     }
 
     public static synchronized void render(GuiGraphics graphics) {
         Minecraft minecraft = Minecraft.getInstance();
+        boolean integrated = TacticalHud.inMatch();
         if (minecraft.options.hideGui || minecraft.player == null
                 || VoicechatClient.CLIENT_CONFIG == null
                 || VoicechatClient.CLIENT_CONFIG.hideIcons.get()) {
+            if (integrated) TacticalHud.updateSpeakers(List.of());
             return;
         }
 
         removeExpired(System.currentTimeMillis());
         if (VoicechatClient.CLIENT_CONFIG.showHudIcons.get()) {
-            renderVoiceStatus(graphics, minecraft);
+            renderVoiceStatus(graphics, minecraft, integrated);
         }
         if (!VoicechatClient.CLIENT_CONFIG.showGroupHud.get()) {
+            if (integrated) TacticalHud.updateSpeakers(List.of());
             return;
         }
         boolean showSelf = VoicechatClient.CLIENT_CONFIG.showOwnGroupIcon.get();
-        List<SpeakerEntry> visible = new ArrayList<>();
-        for (SpeakerEntry speaker : ACTIVE_SPEAKERS.values()) {
-            if (isVisible(speaker, minecraft.player.getUUID(), showSelf)) {
-                visible.add(speaker);
+        UUID localId = minecraft.player.getUUID();
+        var language = net.minecraft.locale.Language.getInstance();
+        if (dirty || !localId.equals(visibleTo) || showSelf != includeSelf || measuredLanguage != language) {
+            List<SpeakerEntry> rows = new ArrayList<>();
+            List<TacticalHud.Speaker> roster = new ArrayList<>();
+            for (SpeakerEntry speaker : ACTIVE_SPEAKERS.values()) {
+                if (!isVisible(speaker, localId, showSelf)) continue;
+                speaker.nameWidth = minecraft.font.width(speaker.name);
+                rows.add(speaker);
+                roster.add(new TacticalHud.Speaker(speaker.id, speaker.name, speaker.channel.getId()));
             }
+            visible = List.copyOf(rows);
+            tactical = List.copyOf(roster);
+            visibleTo = localId;
+            includeSelf = showSelf;
+            measuredLanguage = language;
+            dirty = false;
+        }
+        if (integrated) {
+            TacticalHud.updateSpeakers(tactical);
+            return;
         }
         if (visible.isEmpty()) {
             return;
@@ -101,7 +133,7 @@ public final class VoiceSpeakerHud {
 
         int y = 0;
         for (SpeakerEntry speaker : visible) {
-            int textWidth = minecraft.font.width(speaker.name);
+            int textWidth = speaker.nameWidth;
             int width = AVATAR_SIZE + NAME_GAP + textWidth;
             graphics.fill(0, y - 1, ROW_PAD_X + width + 2, y + AVATAR_SIZE + 1, 0x99000000);
             drawHead(graphics, skinFor(minecraft, speaker.id), ROW_PAD_X, y);
@@ -114,7 +146,7 @@ public final class VoiceSpeakerHud {
         graphics.pose().popPose();
     }
 
-    private static void renderVoiceStatus(GuiGraphics graphics, Minecraft minecraft) {
+    private static void renderVoiceStatus(GuiGraphics graphics, Minecraft minecraft, boolean integrated) {
         var state = ClientManager.getPlayerStateManager();
         net.minecraft.network.chat.Component status;
         int color;
@@ -133,8 +165,8 @@ public final class VoiceSpeakerHud {
 
         float scale = 0.7F;
         int textWidth = minecraft.font.width(status);
-        int x = 2;
-        int y = 2;
+        int x = integrated ? Math.max(2, graphics.guiWidth() - Math.round(textWidth * scale) - 8) : 2;
+        int y = integrated ? 8 : 2;
 
         graphics.pose().pushPose();
         graphics.pose().scale(scale, scale, 1F);
@@ -147,10 +179,16 @@ public final class VoiceSpeakerHud {
     }
 
     private static void removeExpired(long now) {
+        if (now <= nextExpiry) return;
+        nextExpiry = Long.MAX_VALUE;
         Iterator<SpeakerEntry> iterator = ACTIVE_SPEAKERS.values().iterator();
         while (iterator.hasNext()) {
-            if (iterator.next().expiresAt < now) {
+            long deadline = iterator.next().expiresAt;
+            if (deadline < now) {
                 iterator.remove();
+                dirty = true;
+            } else {
+                nextExpiry = Math.min(nextExpiry, deadline);
             }
         }
     }
@@ -173,7 +211,7 @@ public final class VoiceSpeakerHud {
     private static int nameColor(SpeakerEntry speaker) {
         return switch (speaker.channel) {
             case SQUAD -> SQUAD_GREEN;
-            case COMMAND -> COMMAND_PURPLE;
+            case COMMAND -> COMMAND_YELLOW;
             case PUBLIC -> PUBLIC_BLUE;
         };
     }
@@ -196,6 +234,7 @@ public final class VoiceSpeakerHud {
     private static final class SpeakerEntry {
         private final UUID id;
         private String name;
+        private int nameWidth;
         private VoiceChannel channel = VoiceChannel.PUBLIC;
         private boolean forceVisible;
         private long expiresAt;
